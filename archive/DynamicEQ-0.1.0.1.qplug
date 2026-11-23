@@ -1,0 +1,687 @@
+-- Dynamic EQ
+-- Developer: Pierce Mims / Vivo Technologies
+-- 11 2026
+--
+-- How it works (all audio is native Q-SYS DSP, Lua never touches samples):
+--   Each band is one cascaded stage:  out = in - BP(in) + G * Comp(BP(in))
+--   BP   = native Band-Pass Filter (0 dB at centre, sets frequency/bandwidth)
+--   Comp = native Compressor fed by the band-passed signal (in-band detection),
+--          Depth = max cut (Range), Output Gain = static band gain (G)
+--   Mix  = 3-input Matrix Mixer: dry + inverted BP + compressed BP
+--   With no gain reduction and G = 0 dB the stage sums back to exactly the
+--   input, whatever the filter shape, so an idle band is perfectly transparent.
+--   This is the Regalia-Mitra peaking structure: the band behaves like a PEQ
+--   whose gain = static gain + live gain reduction.
+-- Lua only copies control values and redraws the EzSVG graph, and only when
+-- something changed, at the rate set by the "Graph Refresh" property.
+
+BuildVersion = "0.1.0.1"
+
+PluginInfo = {
+  Name = "Vivo~Dynamic EQ v" .. BuildVersion,
+  Version = BuildVersion,
+  BuildVersion = BuildVersion,
+  Id = "2ee1804e-397a-4b7b-8411-42d464e34f72",
+  Author = "Pierce Mims",
+  Description = "Multi-band dynamic EQ built from native DSP, with a live EzSVG response graph",
+}
+
+--*** Shared constants (design time and run time) ***
+LabelW = 64           -- left label column
+ColW = 62             -- one column per band
+BoxW = 54             -- text box width
+RowH = 24             -- text box row pitch
+GraphH = 240
+GraphMinW = 560
+MeterH = 64
+Pad = 8
+
+BandColors = {
+  {95, 179, 255}, {255, 140, 90}, {120, 220, 140}, {230, 110, 200},
+  {250, 205, 80}, {150, 140, 255}, {80, 220, 220}, {255, 110, 110},
+}
+
+-- Rows of per-band controls: control base name, row label, kind
+BandRows = {
+  {"Band Enable", "On", "Button"},
+  {"Listen", "Listen", "Button"},
+  {"Frequency", "Freq", "Text"},
+  {"Bandwidth", "BW (oct)", "Text"},
+  {"Gain", "Gain", "Text"},
+  {"Threshold", "Thresh", "Text"},
+  {"Ratio", "Ratio", "Text"},
+  {"Range", "Range", "Text"},
+  {"Attack", "Attack", "Text"},
+  {"Release", "Release", "Text"},
+}
+
+function GraphSize(numBands)
+  return math.max(GraphMinW, LabelW + numBands * ColW), GraphH
+end
+
+function DefaultFreq(band, numBands)
+  if numBands < 2 then
+    return 1000
+  end
+  local f = 100 * (8000 / 100) ^ ((band - 1) / (numBands - 1))
+  -- round to 2 significant figures so defaults look tidy
+  local p = 10 ^ (math.floor(math.log(f, 10)) - 1)
+  return math.floor(f / p + 0.5) * p
+end
+
+--*** Reserved functions ***
+function GetColor(props)
+  return {32, 67, 91}
+end
+
+function GetPrettyName(props)
+  return "Dynamic EQ " .. props["Bands"].Value .. " Band v" .. BuildVersion
+end
+
+function GetProperties()
+  return {
+    {Name = "Bands", Type = "integer", Min = 1, Max = 8, Value = 4},
+    {Name = "Channels", Type = "integer", Min = 1, Max = 8, Value = 2},
+    {Name = "Soft Knee (dB)", Type = "double", Min = 0, Max = 24, Value = 6},
+    {Name = "Graph Refresh", Type = "enum", Choices = {"5 Hz", "10 Hz", "15 Hz", "20 Hz"}, Value = "10 Hz"},
+    {Name = "Graph Range", Type = "enum", Choices = {"+/-12 dB", "+/-18 dB", "+/-24 dB"}, Value = "+/-18 dB"},
+    {Name = "Debug Print", Type = "boolean", Value = false},
+  }
+end
+
+function GetPins(props)
+  local pins = {}
+  for c = 1, props["Channels"].Value do
+    table.insert(pins, {Name = "Input " .. c, Direction = "input"})
+  end
+  for c = 1, props["Channels"].Value do
+    table.insert(pins, {Name = "Output " .. c, Direction = "output"})
+  end
+  return pins
+end
+
+function GetControls(props)
+  local ctrls = {}
+  local nB = props["Bands"].Value
+  table.insert(ctrls, {Name = "Bypass", ControlType = "Button", ButtonType = "Toggle", DefaultValue = false, PinStyle = "Both", UserPin = true})
+  table.insert(ctrls, {Name = "Graph", ControlType = "Button", ButtonType = "Momentary", PinStyle = "None", UserPin = false})
+  for b = 1, nB do
+    local s = " " .. b
+    table.insert(ctrls, {Name = "Band Enable" .. s, ControlType = "Button", ButtonType = "Toggle", DefaultValue = true, PinStyle = "Both", UserPin = true})
+    table.insert(ctrls, {Name = "Listen" .. s, ControlType = "Button", ButtonType = "Toggle", DefaultValue = false, PinStyle = "Both", UserPin = true})
+    table.insert(ctrls, {Name = "Frequency" .. s, ControlType = "Knob", ControlUnit = "Hz", Min = 20, Max = 20000, DefaultValue = DefaultFreq(b, nB), PinStyle = "Both", UserPin = true})
+    table.insert(ctrls, {Name = "Bandwidth" .. s, ControlType = "Knob", ControlUnit = "Float", Min = 0.05, Max = 3, DefaultValue = 1, PinStyle = "Both", UserPin = true})
+    table.insert(ctrls, {Name = "Gain" .. s, ControlType = "Knob", ControlUnit = "dB", Min = -18, Max = 18, DefaultValue = 0, PinStyle = "Both", UserPin = true})
+    table.insert(ctrls, {Name = "Threshold" .. s, ControlType = "Knob", ControlUnit = "dB", Min = -60, Max = 20, DefaultValue = -20, PinStyle = "Both", UserPin = true})
+    table.insert(ctrls, {Name = "Ratio" .. s, ControlType = "Knob", ControlUnit = "Float", Min = 1, Max = 20, DefaultValue = 3, PinStyle = "Both", UserPin = true})
+    table.insert(ctrls, {Name = "Range" .. s, ControlType = "Knob", ControlUnit = "dB", Min = 0, Max = 20, DefaultValue = 12, PinStyle = "Both", UserPin = true})
+    table.insert(ctrls, {Name = "Attack" .. s, ControlType = "Knob", ControlUnit = "Seconds", Min = 0.0001, Max = 0.1, DefaultValue = 0.005, PinStyle = "Both", UserPin = true})
+    table.insert(ctrls, {Name = "Release" .. s, ControlType = "Knob", ControlUnit = "Seconds", Min = 0.01, Max = 5, DefaultValue = 0.15, PinStyle = "Both", UserPin = true})
+    table.insert(ctrls, {Name = "Gain Reduction" .. s, ControlType = "Indicator", IndicatorType = "Meter", Min = -20, Max = 0, PinStyle = "Output", UserPin = true})
+  end
+  return ctrls
+end
+
+function GetComponents(props)
+  local comps = {}
+  local nB = props["Bands"].Value
+  local nC = props["Channels"].Value
+  local mct = nC > 1 and 3 or 1
+  local mcc = nC > 1 and nC or 2
+  for b = 1, nB do
+    table.insert(comps, {Name = "DynBP" .. b, Type = "filter_bandpass", Properties = {
+      multi_channel_type = mct, multi_channel_count = mcc, response_panel_enabled = false}})
+    table.insert(comps, {Name = "DynComp" .. b, Type = "compressor", Properties = {
+      multi_channel_type = mct, multi_channel_count = mcc, b_has_sidechain = false,
+      detector_time = 0.005, bypass_mode = 0}})
+    table.insert(comps, {Name = "DynMix" .. b, Type = "mixer", Properties = {
+      n_inputs = 3 * nC, n_outputs = nC, label_controls = false, crosspoint_mute = true,
+      input_bank_strategy = 0, output_bank_strategy = 0}})
+  end
+  return comps
+end
+
+-- Pin names of embedded processing blocks (pattern from QSC's Crossfade Router plugin):
+--   mono          "<Comp> Input" / "<Comp> Output"           (no number)
+--   multi-channel "<Comp> Input Channel n" / "<Comp> Output Channel n"
+-- The matrix mixer always uses numbered pins: "<Comp> Input n" / "<Comp> Output n".
+function ProcPin(comp, dir, ch, nC)
+  if nC > 1 then
+    return comp .. " " .. dir .. " Channel " .. ch
+  end
+  return comp .. " " .. dir
+end
+
+function GetWiring(props)
+  local wiring = {}
+  local nB = props["Bands"].Value
+  local nC = props["Channels"].Value
+  for b = 1, nB do
+    local bp = "DynBP" .. b
+    local cp = "DynComp" .. b
+    local mx = "DynMix" .. b
+    for c = 1, nC do
+      local src = b == 1 and ("Input " .. c) or ("DynMix" .. (b - 1) .. " Output " .. c)
+      -- stage input -> band-pass and mixer dry input
+      table.insert(wiring, {src, ProcPin(bp, "Input", c, nC), mx .. " Input " .. c})
+      -- band-pass -> compressor and mixer inverted input
+      table.insert(wiring, {ProcPin(bp, "Output", c, nC), ProcPin(cp, "Input", c, nC), mx .. " Input " .. (nC + c)})
+      -- compressed band -> mixer
+      table.insert(wiring, {ProcPin(cp, "Output", c, nC), mx .. " Input " .. (2 * nC + c)})
+    end
+  end
+  for c = 1, nC do
+    table.insert(wiring, {"DynMix" .. nB .. " Output " .. c, "Output " .. c})
+  end
+  return wiring
+end
+
+function GetControlLayout(props)
+  local layout = {}
+  local graphics = {}
+  local nB = props["Bands"].Value
+  local gw, gh = GraphSize(nB)
+  local xi = Pad
+  local yi = Pad
+  local yGraph = yi + 26
+  local yGrid = yGraph + gh + 10
+  local yRows = yGrid + 18
+  local yMeter = yRows + #BandRows * RowH + 4
+  local totalW = gw + Pad * 2
+  local totalH = yMeter + MeterH + 16 + Pad
+
+  -- background panel
+  table.insert(graphics, {Type = "GroupBox", Fill = {22, 26, 31}, StrokeWidth = 0, CornerRadius = 8,
+    Position = {0, 0}, Size = {totalW, totalH}})
+  table.insert(graphics, {Type = "Label", Text = "DYNAMIC EQ", FontSize = 14, IsBold = true, HTextAlign = "Left",
+    Color = {230, 235, 240}, Position = {xi, yi}, Size = {200, 20}})
+  layout["Bypass"] = {PrettyName = "Bypass", Style = "Button", ButtonStyle = "Toggle", Legend = "Bypass",
+    Color = {200, 60, 60}, OffColor = {44, 50, 58}, UnlinkOffColor = true, TextColor = {230, 235, 240},
+    FontSize = 11, CornerRadius = 3, StrokeWidth = 0, Position = {xi + gw - 72, yi}, Size = {72, 20}}
+
+  -- graph surface (EzSVG drawn at run time)
+  layout["Graph"] = {PrettyName = "Graph", Style = "Button", ButtonStyle = "Momentary", Legend = "",
+    Color = {20, 24, 29}, OffColor = {20, 24, 29}, UnlinkOffColor = true, StrokeWidth = 0, CornerRadius = 6,
+    Margin = 0, Padding = 0, Position = {xi, yGraph}, Size = {gw, gh}}
+
+  -- row labels
+  for r, row in ipairs(BandRows) do
+    table.insert(graphics, {Type = "Label", Text = row[2], FontSize = 11, HTextAlign = "Right", Color = {150, 160, 172},
+      Position = {xi, yRows + (r - 1) * RowH}, Size = {LabelW - 8, 20}})
+  end
+  table.insert(graphics, {Type = "Label", Text = "GR", FontSize = 11, HTextAlign = "Right", Color = {150, 160, 172},
+    Position = {xi, yMeter + MeterH / 2 - 10}, Size = {LabelW - 8, 20}})
+
+  -- one column per band (cookie cutter)
+  for b = 1, nB do
+    local col = BandColors[(b - 1) % #BandColors + 1]
+    local xCol = xi + LabelW + (b - 1) * ColW
+    local xBox = xCol + (ColW - BoxW) / 2
+    table.insert(graphics, {Type = "Label", Text = "Band " .. b, FontSize = 11, IsBold = true, HTextAlign = "Center",
+      Color = col, Position = {xBox, yGrid}, Size = {BoxW, 16}})
+    for r, row in ipairs(BandRows) do
+      local name = row[1] .. " " .. b
+      local pos = {xBox, yRows + (r - 1) * RowH}
+      if row[3] == "Button" then
+        local on = row[1] == "Listen" and {230, 180, 40} or col
+        layout[name] = {PrettyName = "Band " .. b .. "~" .. row[1], Style = "Button", ButtonStyle = "Toggle",
+          Legend = row[2], Color = on, OffColor = {44, 50, 58}, UnlinkOffColor = true, TextColor = {20, 24, 29},
+          FontSize = 10, CornerRadius = 3, StrokeWidth = 0, Position = pos, Size = {BoxW, 20}}
+      else
+        layout[name] = {PrettyName = "Band " .. b .. "~" .. row[1], Style = "Text", Color = {12, 14, 17},
+          TextColor = {225, 230, 236}, FontSize = 11, CornerRadius = 3, StrokeWidth = 0,
+          Position = pos, Size = {BoxW, 20}}
+      end
+    end
+    layout["Gain Reduction " .. b] = {PrettyName = "Band " .. b .. "~Gain Reduction", Style = "Meter",
+      MeterStyle = "Reduction", Color = col, BackgroundColor = {12, 14, 17}, StrokeWidth = 0,
+      Position = {xCol + (ColW - 16) / 2, yMeter}, Size = {16, MeterH}}
+  end
+  return layout, graphics
+end
+
+--*** Run time ***
+if Controls then
+  rapidjson = require("rapidjson")
+  EzSVG = require("EzSVG")
+
+  NumBands = Properties["Bands"].Value
+  NumCh = Properties["Channels"].Value
+  DebugOn = Properties["Debug Print"].Value
+  RefreshHz = tonumber(Properties["Graph Refresh"].Value:match("%d+")) or 10
+  DbRange = tonumber(Properties["Graph Range"].Value:match("%d+")) or 18
+  GW, GH = GraphSize(NumBands)
+
+  print(PluginInfo.Name .. " starting, " .. NumBands .. " bands, " .. NumCh .. " ch")
+
+  -- Script names of the embedded components' controls are not published, so
+  -- each one is tried from a short candidate list (first match wins). With
+  -- "Debug Print" on, every embedded control name is dumped at start-up.
+  BPNames = {
+    Frequency = {"frequency"},
+    Bandwidth = {"bandwidth"},
+    Gain = {"gain"},
+  }
+  CompNames = {
+    Threshold = {"threshold", "threshold.level"},
+    Ratio = {"ratio"},
+    Attack = {"attack", "attack.time"},
+    Release = {"release", "release.time"},
+    Knee = {"knee", "soft.knee"},
+    Depth = {"depth", "range"},
+    OutGain = {"output.gain", "makeup.gain", "makeup", "gain"},
+    Applied = {"applied.gain", "gain.reduction", "reduction", "applied"},
+  }
+
+  --*** Helpers ***
+  function Dbg(msg)
+    if DebugOn then
+      print(msg)
+    end
+  end
+
+  function TryCtl(comp, name)
+    local ok, c = pcall(function() return comp[name] end)
+    if ok then
+      return c
+    end
+    return nil
+  end
+
+  function FindCtl(comp, compName, names)
+    for _, n in ipairs(names) do
+      local c = TryCtl(comp, n)
+      if c ~= nil then
+        return c
+      end
+    end
+    print("WARN: " .. compName .. " has no control named " .. table.concat(names, " / "))
+    return nil
+  end
+
+  function SetVal(ctl, v)
+    if ctl then
+      ctl.Value = v
+    end
+  end
+
+  function SetBool(ctl, v)
+    if ctl then
+      ctl.Boolean = v
+    end
+  end
+
+  function DumpControls(compName, comp)
+    local ok, list = pcall(Component.GetControls, comp)
+    if not ok or type(list) ~= "table" then
+      ok, list = pcall(Component.GetControls, compName)
+    end
+    if ok and type(list) == "table" then
+      local names = {}
+      for _, c in ipairs(list) do
+        table.insert(names, tostring(c.Name))
+      end
+      print(compName .. " controls: " .. table.concat(names, ", "))
+    else
+      print(compName .. ": could not list controls")
+    end
+  end
+
+  function Hex(rgb)
+    return string.format("#%02X%02X%02X", rgb[1], rgb[2], rgb[3])
+  end
+
+  function R1(v)
+    return math.floor(v * 10 + 0.5) / 10
+  end
+
+  --*** Band objects ***
+  Bands = {}
+  for b = 1, NumBands do
+    local band = {}
+    band.Bp = _G["DynBP" .. b]
+    band.Comp = _G["DynComp" .. b]
+    band.Mix = _G["DynMix" .. b]
+    band.C = {}
+    for k, v in pairs(BPNames) do
+      band.C["BP" .. k] = FindCtl(band.Bp, "DynBP" .. b, v)
+    end
+    for k, v in pairs(CompNames) do
+      band.C[k] = FindCtl(band.Comp, "DynComp" .. b, v)
+    end
+    band.Color = BandColors[(b - 1) % #BandColors + 1]
+    band.Hex = Hex(band.Color)
+    band.Applied = 0
+    band.DrawnApplied = 0
+    band.Hr = {}
+    band.Hi = {}
+    Bands[b] = band
+    if DebugOn then
+      DumpControls("DynBP" .. b, band.Bp)
+      DumpControls("DynComp" .. b, band.Comp)
+      DumpControls("DynMix" .. b, band.Mix)
+    end
+  end
+
+  function BandCtl(name, b)
+    return Controls[name .. " " .. b]
+  end
+
+  --*** Audio state ***
+  function MixInput(band, i, key)
+    return TryCtl(band.Mix, "input." .. i .. "." .. key)
+  end
+
+  function RouteMixer(band)
+    -- input i (1..3N) goes to output ((i-1) % N) + 1, everything else off
+    for i = 1, 3 * NumCh do
+      for o = 1, NumCh do
+        local on = ((i - 1) % NumCh) + 1 == o
+        SetBool(TryCtl(band.Mix, "input." .. i .. ".output." .. o .. ".mute"), not on)
+        SetVal(TryCtl(band.Mix, "input." .. i .. ".output." .. o .. ".gain"), on and 0 or -100)
+      end
+      SetVal(MixInput(band, i, "gain"), 0)
+      SetBool(MixInput(band, i, "invert"), i > NumCh and i <= 2 * NumCh)
+    end
+    for o = 1, NumCh do
+      SetVal(TryCtl(band.Mix, "output." .. o .. ".gain"), 0)
+      SetBool(TryCtl(band.Mix, "output." .. o .. ".mute"), false)
+    end
+  end
+
+  function BandActive(b)
+    return BandCtl("Band Enable", b).Boolean and not Controls.Bypass.Boolean
+  end
+
+  function ApplyBandState(b)
+    local band = Bands[b]
+    local active = BandActive(b)
+    local listen = active and BandCtl("Listen", b).Boolean
+    for c = 1, NumCh do
+      SetBool(MixInput(band, c, "mute"), listen)                        -- dry
+      SetBool(MixInput(band, NumCh + c, "mute"), (not active) or listen) -- -BP
+      SetBool(MixInput(band, 2 * NumCh + c, "mute"), not active)        -- G * Comp(BP)
+    end
+  end
+
+  function ApplyFilter(b)
+    local band = Bands[b]
+    SetVal(band.C.BPFrequency, BandCtl("Frequency", b).Value)
+    SetVal(band.C.BPBandwidth, BandCtl("Bandwidth", b).Value)
+    SetVal(band.C.BPGain, 0)
+    Precompute(b)
+  end
+
+  function ApplyDynamics(b)
+    local c = Bands[b].C
+    SetVal(c.Threshold, BandCtl("Threshold", b).Value)
+    SetVal(c.Ratio, BandCtl("Ratio", b).Value)
+    SetVal(c.Depth, BandCtl("Range", b).Value)
+    SetVal(c.Attack, BandCtl("Attack", b).Value)
+    SetVal(c.Release, BandCtl("Release", b).Value)
+    SetVal(c.OutGain, BandCtl("Gain", b).Value)
+  end
+
+  --*** Graph ***
+  NumPts = 120
+  PL = 30
+  PR = 8
+  PT = 8
+  PB = 18
+  PW = GW - PL - PR
+  PH = GH - PT - PB
+  FMin = 20
+  FMax = 20000
+  LogSpan = math.log(FMax / FMin, 10)
+
+  Freqs = {}
+  Xs = {}
+  for i = 1, NumPts do
+    local t = (i - 1) / (NumPts - 1)
+    Freqs[i] = FMin * (FMax / FMin) ^ t
+    Xs[i] = R1(PL + PW * t)
+  end
+
+  function XFreq(f)
+    return PL + PW * math.log(f / FMin, 10) / LogSpan
+  end
+
+  function YDb(db)
+    if db > DbRange then
+      db = DbRange
+    elseif db < -DbRange then
+      db = -DbRange
+    end
+    return PT + PH * (DbRange - db) / (2 * DbRange)
+  end
+
+  -- 2nd-order 0 dB band-pass H(f) for the band, cached until freq/BW change
+  function Precompute(b)
+    local band = Bands[b]
+    local f0 = BandCtl("Frequency", b).Value
+    local n = 2 ^ BandCtl("Bandwidth", b).Value
+    local q = math.sqrt(n) / (n - 1)
+    for i = 1, NumPts do
+      local x = Freqs[i] / f0
+      local a = x / q
+      local dr = 1 - x * x
+      local d = dr * dr + a * a
+      band.Hr[i] = a * a / d
+      band.Hi[i] = a * dr / d
+    end
+    Dirty = true
+  end
+
+  -- dB contribution of one band at point i for a band gain of gDb
+  function BandDb(band, i, gLin)
+    local k = gLin - 1
+    local re = 1 + k * band.Hr[i]
+    local im = k * band.Hi[i]
+    return 10 * math.log(re * re + im * im, 10)
+  end
+
+  function BuildGrid()
+    local g = EzSVG.Group()
+    local function Label(txt, x, y, anchor)
+      pcall(function()
+        g:add(EzSVG.Text(txt, x, y, {fill = "#7D8894", font_size = 9, font_family = "Roboto", text_anchor = anchor}))
+      end)
+    end
+    -- minor frequency lines
+    for _, dec in ipairs({10, 100, 1000, 10000}) do
+      for m = 2, 9 do
+        local f = dec * m
+        if f > FMin and f < FMax then
+          local x = R1(XFreq(f))
+          g:add(EzSVG.Line(x, PT, x, PT + PH, {stroke = "#232A32", stroke_width = 1}))
+        end
+      end
+    end
+    -- major frequency lines and labels
+    local majors = {{20, "20"}, {50, "50"}, {100, "100"}, {200, "200"}, {500, "500"}, {1000, "1k"},
+      {2000, "2k"}, {5000, "5k"}, {10000, "10k"}, {20000, "20k"}}
+    for _, m in ipairs(majors) do
+      local x = R1(XFreq(m[1]))
+      g:add(EzSVG.Line(x, PT, x, PT + PH, {stroke = "#2E3742", stroke_width = 1}))
+      local anchor = "middle"
+      if m[1] == FMin then
+        anchor = "start"
+      elseif m[1] == FMax then
+        anchor = "end"
+      end
+      Label(m[2], x, GH - 5, anchor)
+    end
+    -- dB lines and labels
+    local step = DbRange <= 12 and 3 or 6
+    for db = -DbRange, DbRange, step do
+      local y = R1(YDb(db))
+      local col = db == 0 and "#4A5664" or "#2A323C"
+      g:add(EzSVG.Line(PL, y, PL + PW, y, {stroke = col, stroke_width = 1}))
+      Label((db > 0 and "+" or "") .. db, PL - 4, y + 3, "end")
+    end
+    return g
+  end
+
+  GridGroup = BuildGrid()
+  Dirty = true
+
+  function Draw()
+    Dirty = false
+    local bypass = Controls.Bypass.Boolean
+    local doc = EzSVG.Document(GW, GH, "#14181D")
+    doc:add(GridGroup)
+
+    -- per-band linear gains (static and live), skipping inactive bands
+    local act = {}
+    for b, band in ipairs(Bands) do
+      if BandActive(b) then
+        local gs = BandCtl("Gain", b).Value
+        local gl = gs + band.Applied
+        table.insert(act, {band = band, b = b, gs = gs, gl = gl,
+          ls = 10 ^ (gs / 20), ll = 10 ^ (gl / 20)})
+      end
+    end
+
+    local y0 = R1(YDb(0))
+    local live = {}
+    local stat = {}
+    local anyStatic = false
+    for i = 1, NumPts do
+      local dl = 0
+      local ds = 0
+      for _, a in ipairs(act) do
+        if a.gl ~= 0 then
+          dl = dl + BandDb(a.band, i, a.ll)
+        end
+        if a.gs ~= 0 then
+          ds = ds + BandDb(a.band, i, a.ls)
+          anyStatic = true
+        end
+      end
+      live[#live + 1] = Xs[i]
+      live[#live + 1] = R1(YDb(dl))
+      stat[#stat + 1] = Xs[i]
+      stat[#stat + 1] = R1(YDb(ds))
+    end
+
+    -- static (at rest) curve, dashed
+    if anyStatic then
+      doc:add(EzSVG.Polyline(stat, {fill = "none", stroke = "#8A96A3", stroke_width = 1,
+        stroke_dasharray = "4,3", stroke_opacity = 0.7}))
+    end
+
+    -- live curve: filled to 0 dB, then the line on top
+    local area = {}
+    for i = 1, #live do
+      area[i] = live[i]
+    end
+    area[#area + 1] = Xs[NumPts]
+    area[#area + 1] = y0
+    area[#area + 1] = Xs[1]
+    area[#area + 1] = y0
+    local lineCol = bypass and "#5A6470" or "#6FB6E8"
+    doc:add(EzSVG.Polygon(area, {fill = "#3B7BA7", fill_opacity = bypass and 0.08 or 0.28, stroke = "none"}))
+    doc:add(EzSVG.Polyline(live, {fill = "none", stroke = lineCol, stroke_width = 2}))
+
+    -- band markers: ring = static gain, dot = live gain
+    for b, band in ipairs(Bands) do
+      local f0 = BandCtl("Frequency", b).Value
+      local x = R1(XFreq(f0))
+      local active = BandActive(b)
+      local gs = BandCtl("Gain", b).Value
+      local gl = gs + band.Applied
+      local ys = R1(YDb(gs))
+      local yl = R1(YDb(gl))
+      local op = active and 1 or 0.35
+      if active and math.abs(yl - ys) > 1 then
+        doc:add(EzSVG.Line(x, ys, x, yl, {stroke = band.Hex, stroke_width = 2, stroke_opacity = 0.6}))
+      end
+      doc:add(EzSVG.Circle(x, ys, 6, {fill = "none", stroke = band.Hex, stroke_width = 1.5, stroke_opacity = op}))
+      doc:add(EzSVG.Circle(x, active and yl or ys, 3.5, {fill = band.Hex, fill_opacity = op, stroke = "none"}))
+      pcall(function()
+        doc:add(EzSVG.Text(tostring(b), x, R1(math.min(ys, yl) - 10), {fill = band.Hex, fill_opacity = op,
+          font_size = 10, font_family = "Roboto", font_weight = "bold", text_anchor = "middle"}))
+      end)
+    end
+
+    if bypass then
+      pcall(function()
+        doc:add(EzSVG.Text("BYPASSED", PL + PW / 2, PT + 18, {fill = "#C84040", font_size = 13,
+          font_family = "Roboto", font_weight = "bold", text_anchor = "middle"}))
+      end)
+    end
+
+    Controls.Graph.Legend = rapidjson.encode({DrawChrome = false, IconData = Crypto.Base64Encode(doc:toString())})
+    for _, band in ipairs(Bands) do
+      band.DrawnApplied = band.Applied
+    end
+  end
+
+  --*** Meter poll + throttled redraw ***
+  PollTimer = Timer.New()
+  PollTimer.EventHandler = function()
+    for b, band in ipairs(Bands) do
+      local ctl = band.C.Applied
+      if ctl then
+        local v = ctl.Value
+        if v > 0 then
+          v = 0
+        end
+        if math.abs(v - band.Applied) > 0.05 then
+          band.Applied = v
+          BandCtl("Gain Reduction", b).Value = v
+        end
+        if math.abs(v - band.DrawnApplied) > 0.15 then
+          Dirty = true
+        end
+      end
+    end
+    if Dirty then
+      Draw()
+    end
+  end
+
+  --*** Event handlers ***
+  for b = 1, NumBands do
+    BandCtl("Frequency", b).EventHandler = function() ApplyFilter(b) end
+    BandCtl("Bandwidth", b).EventHandler = function() ApplyFilter(b) end
+    for _, n in ipairs({"Threshold", "Ratio", "Range", "Attack", "Release", "Gain"}) do
+      BandCtl(n, b).EventHandler = function()
+        ApplyDynamics(b)
+        Dirty = true
+      end
+    end
+    BandCtl("Band Enable", b).EventHandler = function()
+      ApplyBandState(b)
+      Dirty = true
+    end
+    BandCtl("Listen", b).EventHandler = function()
+      ApplyBandState(b)
+      Dirty = true
+    end
+  end
+
+  Controls.Bypass.EventHandler = function()
+    for b = 1, NumBands do
+      ApplyBandState(b)
+    end
+    Dirty = true
+  end
+
+  --*** Initialization ***
+  function Initialize()
+    local knee = Properties["Soft Knee (dB)"].Value
+    for b = 1, NumBands do
+      RouteMixer(Bands[b])
+      SetVal(Bands[b].C.Knee, knee)
+      ApplyFilter(b)
+      ApplyDynamics(b)
+      ApplyBandState(b)
+    end
+    Draw()
+    PollTimer:Start(1 / RefreshHz)
+    Dbg("Initialized, graph " .. GW .. "x" .. GH .. " at " .. RefreshHz .. " Hz")
+  end
+
+  Initialize()
+end
