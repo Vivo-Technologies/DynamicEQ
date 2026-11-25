@@ -21,7 +21,7 @@
 -- Lua only copies control values and redraws the EzSVG graph, and only when
 -- something changed (or every tick while the RTA is on), at the "Graph Refresh" rate.
 
-BuildVersion = "0.2.5.0"
+BuildVersion = "1.0.0.0"
 
 PluginInfo = {
   Name = "Vivo~Dynamic EQ v" .. BuildVersion,

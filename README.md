@@ -2,7 +2,7 @@
 
 Multi-band dynamic EQ for Q-SYS Designer with a live graph, built-in RTA (Pre/Post) and cross-instance Copy/Paste.
 
-- Version: 0.2.5.0 (`DynamicEQ.qplug`)
+- Version: 1.0.0.0 (`DynamicEQ.qplug`)
 - Install: copy `DynamicEQ.qplug` to `Documents\QSC\Q-Sys Designer\Plugins\DynamicEQ\`
 - Features: 1-8 bands, 1-8 channels, band-coloured knobs with readouts, Copy/Paste between instances
   (Notifications clipboard, format v2), Flat, RTA 1/3 oct default, log-taper Attack/Release.
